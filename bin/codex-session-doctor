@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Report and repair provider tags on the shared local Codex session pool.
+
+Sessions live in one pool under CODEX_HOME. The auth mode (ChatGPT account vs API
+key) is never recorded on a session. What decides visibility is
+threads.model_provider compared against the active model_provider in config.toml.
+
+Read-only by default. --relabel and --normalize are the only writing modes, and
+both snapshot the state DB first.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+
+# Provider ids Codex has been observed to record for OpenAI-backed logins.
+KNOWN_OPENAI_BACKED = ("openai", "codex", "chatgpt")
+
+
+def die(message: str) -> None:
+    print(f"Error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def find_state_db(home: str) -> str:
+    """Codex versions the state DB filename; use the highest version present."""
+    names = [n for n in os.listdir(home) if re.fullmatch(r"state_\d+\.sqlite", n)]
+    if not names:
+        die(f"no state_*.sqlite found in {home}")
+    names.sort(key=lambda n: int(re.search(r"\d+", n).group()))
+    return names[-1]
+
+
+def read_active_config(config_path: str) -> tuple[str | None, str | None]:
+    """Return (model_provider, openai_base_url) from top-level config keys.
+
+    model_provider is None when config.toml does not pin it. That case is unsafe:
+    the id Codex records then depends on the version and the login method, so the
+    pool can split across ids with no action from the user.
+    """
+    provider, base_url = None, None
+    if not os.path.exists(config_path):
+        return provider, base_url
+    with open(config_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if stripped.startswith("["):
+                break  # top-level section is over
+            m = re.match(r'model_provider\s*=\s*"([^"]*)"', stripped)
+            if m:
+                provider = m.group(1)
+            m = re.match(r'openai_base_url\s*=\s*"([^"]*)"', stripped)
+            if m:
+                base_url = m.group(1)
+    return provider, base_url
+
+
+def read_auth_mode(home: str) -> str:
+    path = os.path.join(home, "auth.json")
+    if not os.path.exists(path):
+        return "none (not logged in)"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return "unreadable"
+    if data.get("OPENAI_API_KEY"):
+        return "api-key"
+    if data.get("tokens") or data.get("id_token"):
+        return "chatgpt-account"
+    return "unknown"
+
+
+class Pool:
+    """The session pool under one CODEX_HOME."""
+
+    def __init__(self, home: str) -> None:
+        self.home = home
+        if not os.path.isdir(home):
+            die(f"CODEX_HOME does not exist: {home}")
+        self.state_db = find_state_db(home)
+        self.db_path = os.path.join(home, self.state_db)
+        self.config_path = os.path.join(home, "config.toml")
+        self.provider, self.base_url = read_active_config(self.config_path)
+        self.auth_mode = read_auth_mode(home)
+
+    def connect_ro(self) -> sqlite3.Connection:
+        return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+
+    def threads(self) -> list[dict]:
+        with self.connect_ro() as conn:
+            rows = conn.execute(
+                "select model_provider, archived, id, title, name, cwd, rollout_path "
+                "from threads order by coalesce(updated_at_ms, updated_at * 1000) desc"
+            ).fetchall()
+        return [{
+            "id": tid,
+            "provider": provider,
+            "archived": bool(archived),
+            "label": (name or title or "").replace("\n", " ")[:60],
+            "cwd": cwd,
+            "rollout_exists": os.path.exists(rollout or ""),
+        } for provider, archived, tid, title, name, cwd, rollout in rows]
+
+    def recorded_providers(self) -> list[str]:
+        with self.connect_ro() as conn:
+            return [r[0] for r in conn.execute(
+                "select distinct model_provider from threads")]
+
+    def backup(self) -> str:
+        """Consistent snapshot via the SQLite backup API, so WAL content is included."""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target_dir = os.path.join(self.home, "backups", "session-doctor", stamp)
+        os.makedirs(target_dir, exist_ok=True)
+        for part in (os.path.join(self.home, "backups"),
+                     os.path.join(self.home, "backups", "session-doctor"),
+                     target_dir):
+            os.chmod(part, 0o700)
+        target = os.path.join(target_dir, self.state_db)
+        src, dst = self.connect_ro(), sqlite3.connect(target)
+        with dst:
+            src.backup(dst)
+        dst.close()
+        src.close()
+        os.chmod(target, 0o600)
+        return target
+
+    def retag(self, sources: list[str], target: str, apply: bool) -> int:
+        sources = sorted({s for s in sources if s and s != target})
+        if not sources:
+            print("Every session already uses the target provider. Nothing to do.")
+            return 0
+
+        placeholders = ",".join("?" for _ in sources)
+        with self.connect_ro() as conn:
+            affected = conn.execute(
+                f"select id, title, name, model_provider from threads "
+                f"where model_provider in ({placeholders})", sources).fetchall()
+
+        listed = ", ".join(repr(s) for s in sources)
+        if not affected:
+            print(f"No sessions recorded under provider {listed}. Nothing to do.")
+            return 0
+
+        print(f"Sessions recorded under {listed}: {len(affected)}")
+        for tid, title, name, provider in affected:
+            label = (name or title or "").replace("\n", " ")[:60]
+            print(f"  {tid[:8]}  {provider:<16} {label!r}")
+        print(f"\nWould retag them as {target!r}.")
+
+        if not apply:
+            print("\nDry run. Re-run with --apply to write the change.")
+            return 0
+
+        # Serialize writers, then snapshot before touching anything.
+        lock = open(os.path.join(self.home, ".session-doctor.lock"), "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            die("another codex-session-doctor run is in progress")
+
+        print(f"\nState DB backup: {self.backup()}")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                cur = conn.execute(
+                    f"update threads set model_provider = ? "
+                    f"where model_provider in ({placeholders})", [target] + sources)
+            print(f"Retagged {cur.rowcount} sessions as {target!r}.")
+        finally:
+            conn.close()
+            lock.close()
+        print("Reload VS Code (Developer: Reload Window) to refresh the session list.")
+        return 0
+
+
+def report(pool: Pool, as_json: bool) -> int:
+    threads = pool.threads()
+    counts = Counter(t["provider"] for t in threads)
+    hidden = [t for t in threads if t["provider"] != pool.provider]
+    missing = [t for t in threads if not t["rollout_exists"]]
+
+    if as_json:
+        print(json.dumps({
+            "codex_home": pool.home,
+            "state_db": pool.state_db,
+            "auth_mode": pool.auth_mode,
+            "active_provider": pool.provider,
+            "provider_pinned": pool.provider is not None,
+            "openai_base_url": pool.base_url,
+            "counts_by_provider": dict(counts),
+            "hidden_from_active_provider": hidden if pool.provider else [],
+            "missing_transcripts": [t["id"] for t in missing],
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"Codex home        : {pool.home}")
+    print(f"State DB          : {pool.state_db}")
+    print(f"Auth mode         : {pool.auth_mode}")
+    print(f"Active provider   : {pool.provider or '(not pinned in config.toml)'}")
+    print(f"openai_base_url   : {pool.base_url or '(unset, official endpoint)'}")
+    print(f"Sessions total    : {sum(counts.values())}")
+    print("\nSessions by recorded provider:")
+    for provider, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+        mark = "  <- active" if provider == pool.provider else ""
+        print(f"  {provider:<24} {n:>4}{mark}")
+
+    if pool.provider is None:
+        print("\nWARNING: config.toml does not pin model_provider.")
+        print("The id Codex records then depends on the version and the login method,")
+        print("so switching login can split this pool without you changing anything.")
+        print("Observed ids for OpenAI-backed logins: " + ", ".join(KNOWN_OPENAI_BACKED))
+        print("\nPin it, then converge the pool:")
+        print('  printf \'model_provider = "openai"\\n\' >> "$CODEX_HOME/config.toml"')
+        print("  codex-session-doctor --normalize")
+        print("  codex-session-doctor --normalize --apply")
+    elif hidden:
+        print(f"\n{len(hidden)} session(s) recorded under a different provider.")
+        print("Clients that filter by the active provider will not list these:")
+        for row in hidden[:20]:
+            flag = " [archived]" if row["archived"] else ""
+            print(f"  {row['id'][:8]}  {row['provider']:<16}{flag} {row['label']!r}")
+        if len(hidden) > 20:
+            print(f"  ... and {len(hidden) - 20} more")
+        print("\nThey are not lost. Open one directly by id:")
+        print(f"  codex resume {hidden[0]['id']}")
+        print("\nTo converge every session onto the active provider:")
+        print(f"{'  codex-session-doctor --normalize':<62}# dry run")
+        print("  codex-session-doctor --normalize --apply")
+    else:
+        print("\nEvery session is recorded under the active provider. Nothing hidden.")
+
+    if missing:
+        print(f"\nWarning: {len(missing)} session(s) have an indexed transcript that is "
+              f"missing on disk.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="codex-session-doctor",
+        description="Report and repair provider tags on the shared Codex session pool.",
+        epilog="CODEX_HOME selects the Codex state directory (default: ~/.codex).")
+    parser.add_argument("--json", action="store_true",
+                        help="machine-readable report")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--normalize", action="store_true",
+                      help="retag every session onto the active provider")
+    mode.add_argument("--relabel", metavar="PROVIDER",
+                      help="retag only sessions recorded under PROVIDER")
+    parser.add_argument("--to", metavar="PROVIDER", dest="target",
+                        help="retag target (default: the active provider)")
+    parser.add_argument("--apply", action="store_true",
+                        help="actually write; snapshots the state DB first")
+    args = parser.parse_args(argv)
+
+    if args.apply and not (args.normalize or args.relabel):
+        parser.error("--apply only applies to --normalize or --relabel")
+
+    pool = Pool(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"))
+
+    if not (args.normalize or args.relabel):
+        return report(pool, args.json)
+
+    target = args.target or pool.provider
+    if not target:
+        die("config.toml does not pin model_provider, so there is no target to "
+            "retag onto. Pin it, or pass --to <provider>.")
+
+    sources = pool.recorded_providers() if args.normalize else [args.relabel]
+    return pool.retag(sources, target, args.apply)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

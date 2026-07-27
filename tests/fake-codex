@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Test double for the codex CLI. Never touches the network.
+set -euo pipefail
+
+case "${1:-}" in
+  features)
+    [[ "${2:-}" == "list" ]]
+    if [[ "${FAKE_CODEX_REJECT_CONFIG:-0}" == "1" ]]; then
+      echo "config rejected" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  logout)
+    rm -f "$CODEX_HOME/auth.json"
+    exit 0
+    ;;
+  login)
+    if [[ "${2:-}" == "status" ]]; then
+      [[ -s "$CODEX_HOME/auth.json" ]]
+      printf 'Logged in\n'
+      exit 0
+    fi
+    if [[ "${2:-}" == "--with-api-key" ]]; then
+      key="$(cat)"
+      [[ -n "$key" ]] || exit 1
+      if [[ "${FAKE_CODEX_FAIL_LOGIN:-0}" == "1" ]]; then
+        echo "login failed" >&2
+        exit 1
+      fi
+      printf '{"OPENAI_API_KEY":"%s"}\n' "$key" > "$CODEX_HOME/auth.json"
+      exit 0
+    fi
+    # Browser account login.
+    if [[ "${FAKE_CODEX_FAIL_LOGIN:-0}" == "1" ]]; then
+      echo "login failed" >&2
+      exit 1
+    fi
+    printf '{"tokens":{"id_token":"fake"}}\n' > "$CODEX_HOME/auth.json"
+    exit 0
+    ;;
+esac
+
+echo "fake-codex: unsupported invocation: $*" >&2
+exit 64

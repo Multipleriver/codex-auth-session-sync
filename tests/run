@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+# Every test runs against a throwaway CODEX_HOME and a fake codex CLI.
+# The real ~/.codex is never touched, and nothing here uses the network.
+set -euo pipefail
+
+here="$(cd "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+switch="$root/bin/codex-auth-switch"
+doctor="$root/bin/codex-session-doctor"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+ln -sf "$here/fake-codex" "$work/codex"
+export PATH="$work:$PATH"
+
+pass=0
+fail=0
+
+check() {
+  local label="$1" expected="$2" actual="$3"
+  if [[ "$expected" == "$actual" ]]; then
+    printf '  ok   %s\n' "$label"
+    pass=$((pass + 1))
+  else
+    printf '  FAIL %s\n       expected: %s\n       actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    fail=$((fail + 1))
+  fi
+}
+
+# Routing keys currently in a config, comma-joined.
+routing() {
+  sed -n 's/^\(model_provider\|openai_base_url\)[[:space:]]*=[[:space:]]*//p' \
+    "$1/config.toml" | tr -d '"' | paste -sd, -
+}
+
+distinct_providers() {
+  python3 -c "
+import sqlite3
+db = sqlite3.connect('$1/state_5.sqlite')
+print(db.execute('select count(distinct model_provider) from threads').fetchone()[0])"
+}
+
+# A CODEX_HOME with a session-file sentinel, so we can prove transcripts survive.
+new_home() {
+  local home="$work/home-$1"
+  rm -rf "$home"
+  mkdir -p "$home/sessions/2026/01/01"
+  printf 'sentinel\n' > "$home/sessions/2026/01/01/rollout-test.jsonl"
+  printf '%s\n' 'model = "gpt-5.6-sol"' > "$home/config.toml"
+  printf '{"tokens":{"id_token":"old"}}\n' > "$home/auth.json"
+  echo "$home"
+}
+
+# Seed a threads table. Args: db path, then provider:title pairs.
+seed_db() {
+  local db="$1"; shift
+  python3 - "$db" "$@" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("""create table threads (
+  id text primary key, rollout_path text not null, created_at integer not null,
+  updated_at integer not null, source text not null, model_provider text not null,
+  cwd text not null, title text not null, sandbox_policy text not null,
+  approval_mode text not null, archived integer not null default 0,
+  name text, created_at_ms integer, updated_at_ms integer)""")
+for i, spec in enumerate(sys.argv[2:], start=1):
+    provider, _, title = spec.partition(":")
+    archived = 1 if title.startswith("!") else 0
+    db.execute(
+        "insert into threads (id, rollout_path, created_at, updated_at, source, "
+        "model_provider, cwd, title, sandbox_policy, approval_mode, archived, "
+        "created_at_ms, updated_at_ms) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (f"{i:08d}-0000-0000-0000-00000000000{i}", "/nonexistent/r.jsonl", 1, 1,
+         "cli", provider, "/tmp", title.lstrip("!"), "workspace-write",
+         "on-request", archived, 1000, 1000))
+db.commit()
+db.close()
+PY
+}
+
+# ---------------------------------------------------------------- static checks
+
+echo "== syntax and hygiene =="
+bash -n "$switch" "$here/fake-codex" "$here/run"
+python3 -m py_compile "$doctor"
+rm -rf "$root/bin/__pycache__"
+check "shell and python parse" "0" "0"
+
+# A committed key or private endpoint is the one unrecoverable mistake here.
+if grep -rInE 'sk-[A-Za-z0-9]{16,}' "$root" \
+     --exclude-dir=.git --exclude-dir=__pycache__ >/dev/null; then
+  check "no committed credentials" "clean" "found something"
+else
+  check "no committed credentials" "clean" "clean"
+fi
+
+# ------------------------------------------------------------- codex-auth-switch
+
+echo
+echo "== codex-auth-switch =="
+
+echo "api mode writes a custom endpoint"
+home="$(new_home api)"
+CODEX_HOME="$home" CODEX_API_BASE_URL="https://proxy.example.com/v1" \
+  script -qec "$switch api" /dev/null <<<'test-key-123' >/dev/null
+check "routing keys" "openai,https://proxy.example.com/v1" "$(routing "$home")"
+check "transcript untouched" "sentinel" \
+  "$(cat "$home/sessions/2026/01/01/rollout-test.jsonl")"
+check "api credential stored" "1" "$(grep -c OPENAI_API_KEY "$home/auth.json")"
+
+echo "chatgpt mode drops the custom endpoint"
+CODEX_HOME="$home" "$switch" chatgpt >/dev/null
+check "routing keys" "openai" "$(routing "$home")"
+check "account credential stored" "1" "$(grep -c id_token "$home/auth.json")"
+
+echo "the official endpoint needs no openai_base_url"
+home="$(new_home official)"
+CODEX_HOME="$home" CODEX_API_BASE_URL="https://api.openai.com/v1" \
+  script -qec "$switch api" /dev/null <<<'test-key-123' >/dev/null
+check "routing keys" "openai" "$(routing "$home")"
+
+echo "a custom provider id is replaced, its block kept"
+home="$(new_home custom)"
+cat >> "$home/config.toml" <<'EOF'
+model_provider = "myProvider"
+
+[model_providers.myProvider]
+name = "myProvider"
+base_url = "https://old.example.com/v1"
+EOF
+CODEX_HOME="$home" "$switch" chatgpt >/dev/null
+check "routing keys" "openai" "$(routing "$home")"
+check "custom block kept" "1" \
+  "$(grep -c '^\[model_providers.myProvider\]' "$home/config.toml")"
+
+echo "failed login rolls config and credentials back"
+home="$(new_home rollback)"
+before_config="$(cat "$home/config.toml")"
+before_auth="$(cat "$home/auth.json")"
+set +e
+CODEX_HOME="$home" FAKE_CODEX_FAIL_LOGIN=1 "$switch" chatgpt >/dev/null 2>&1
+status=$?
+set -e
+check "exit code non-zero" "1" "$([[ $status -ne 0 ]] && echo 1 || echo 0)"
+check "config restored" "$before_config" "$(cat "$home/config.toml")"
+check "credentials restored" "$before_auth" "$(cat "$home/auth.json")"
+
+echo "a rejected config rolls back too"
+home="$(new_home badconfig)"
+before_config="$(cat "$home/config.toml")"
+set +e
+CODEX_HOME="$home" FAKE_CODEX_REJECT_CONFIG=1 "$switch" chatgpt >/dev/null 2>&1
+status=$?
+set -e
+check "exit code non-zero" "1" "$([[ $status -ne 0 ]] && echo 1 || echo 0)"
+check "config restored" "$before_config" "$(cat "$home/config.toml")"
+
+echo "--normalize-sessions converges the pool after switching"
+home="$(new_home normalize)"
+printf 'model_provider = "codex"\n' >> "$home/config.toml"
+seed_db "$home/state_5.sqlite" "codex:account session" "openai:api session"
+CODEX_HOME="$home" "$switch" chatgpt --normalize-sessions >/dev/null
+check "provider pinned" "openai" "$(routing "$home")"
+check "pool converged" "1" "$(distinct_providers "$home")"
+
+echo "normalize_sessions in the config file has the same effect"
+home="$(new_home normalize-cfg)"
+printf 'model_provider = "codex"\n' >> "$home/config.toml"
+seed_db "$home/state_5.sqlite" "codex:account session" "openai:api session"
+printf 'normalize_sessions = true\n' > "$work/switch-config"
+CODEX_HOME="$home" CODEX_SWITCH_CONFIG="$work/switch-config" \
+  "$switch" chatgpt >/dev/null
+check "pool converged" "1" "$(distinct_providers "$home")"
+
+echo "without the flag the state DB is byte-identical"
+home="$(new_home no-normalize)"
+printf 'model_provider = "codex"\n' >> "$home/config.toml"
+seed_db "$home/state_5.sqlite" "codex:account session" "openai:api session"
+before_db="$(sha256sum "$home/state_5.sqlite" | cut -d' ' -f1)"
+CODEX_HOME="$home" "$switch" chatgpt >/dev/null
+check "state DB untouched" "$before_db" \
+  "$(sha256sum "$home/state_5.sqlite" | cut -d' ' -f1)"
+
+echo "--provider pins a custom id and gives it its own block"
+home="$(new_home relay)"
+CODEX_HOME="$home" CODEX_API_BASE_URL="https://relay.example.com/v1" \
+  script -qec "$switch api --provider relay" /dev/null <<<'test-key-123' >/dev/null
+check "top-level id" "relay" "$(routing "$home")"
+check "provider block written" "1" \
+  "$(grep -c '^\[model_providers.relay\]$' "$home/config.toml")"
+check "block carries the relay endpoint" "1" \
+  "$(grep -c 'base_url = "https://relay.example.com/v1"' "$home/config.toml")"
+check "auth works for both modes" "1" \
+  "$(grep -c 'requires_openai_auth = true' "$home/config.toml")"
+
+echo "the same id follows the mode's endpoint"
+CODEX_HOME="$home" "$switch" chatgpt --provider relay >/dev/null
+check "id unchanged" "relay" "$(routing "$home")"
+check "endpoint back to official" "1" \
+  "$(grep -c 'base_url = "https://api.openai.com/v1"' "$home/config.toml")"
+check "relay endpoint gone" "0" \
+  "$(grep -c 'relay.example.com' "$home/config.toml")"
+
+echo "repeated switches stay idempotent and keep user blocks"
+home="$(new_home relay-idem)"
+cat >> "$home/config.toml" <<'EOF'
+
+[projects."/home/u/p"]
+trust_level = "trusted"
+
+[model_providers.userOwn]
+name = "userOwn"
+base_url = "https://mine.example.com/v1"
+EOF
+for _ in 1 2 3; do
+  CODEX_HOME="$home" CODEX_API_BASE_URL="https://relay.example.com/v1" \
+    script -qec "$switch api --provider relay" /dev/null <<<'test-key-123' >/dev/null
+done
+check "one managed marker" "1" "$(grep -c 'Managed provider block' "$home/config.toml")"
+check "one relay block" "1" "$(grep -c '^\[model_providers.relay\]$' "$home/config.toml")"
+check "user block kept" "1" "$(grep -c '^\[model_providers.userOwn\]$' "$home/config.toml")"
+check "projects block kept" "1" "$(grep -c 'trust_level' "$home/config.toml")"
+
+echo "switching back to openai removes the managed block"
+CODEX_HOME="$home" CODEX_API_BASE_URL="https://relay.example.com/v1" \
+  script -qec "$switch api --provider openai" /dev/null <<<'test-key-123' >/dev/null
+check "relay block gone" "0" "$(grep -c '^\[model_providers.relay\]$' "$home/config.toml")"
+check "openai_base_url used instead" "openai,https://relay.example.com/v1" \
+  "$(routing "$home")"
+check "user block still kept" "1" "$(grep -c '^\[model_providers.userOwn\]$' "$home/config.toml")"
+
+echo "switching provider id hides the old pool until converged"
+home="$(new_home relay-pool)"
+seed_db "$home/state_5.sqlite" "openai:existing session"
+CODEX_HOME="$home" "$switch" chatgpt >/dev/null            # pins openai first
+out="$(CODEX_HOME="$home" "$switch" chatgpt --provider relay)"
+check "warns about the old id" "1" "$(grep -c 'model_provider was openai, now relay' <<<"$out")"
+check "suggests converging" "1" "$(grep -c -- '--normalize-sessions' <<<"$out")"
+CODEX_HOME="$home" "$switch" chatgpt --provider relay --normalize-sessions >/dev/null
+check "pool converged onto relay" "relay" "$(python3 -c "
+import sqlite3
+db = sqlite3.connect('$home/state_5.sqlite')
+print(db.execute('select distinct model_provider from threads').fetchone()[0])")"
+
+echo "provider id sources and validation"
+home="$(new_home relay-src)"
+printf 'provider_id = "fromfile"\n' > "$work/switch-provider-config"
+CODEX_HOME="$home" CODEX_SWITCH_CONFIG="$work/switch-provider-config" \
+  "$switch" chatgpt >/dev/null
+check "config file source" "fromfile" "$(routing "$home")"
+home="$(new_home relay-env)"
+CODEX_HOME="$home" CODEX_PROVIDER_ID=fromenv "$switch" chatgpt >/dev/null
+check "env source" "fromenv" "$(routing "$home")"
+home="$(new_home relay-prec)"
+CODEX_HOME="$home" CODEX_PROVIDER_ID=fromenv \
+  CODEX_SWITCH_CONFIG="$work/switch-provider-config" \
+  "$switch" chatgpt --provider fromflag >/dev/null
+check "flag wins over env and file" "fromflag" "$(routing "$home")"
+home="$(new_home relay-default)"
+CODEX_HOME="$home" "$switch" chatgpt >/dev/null
+check "default is openai" "openai" "$(routing "$home")"
+set +e
+CODEX_HOME="$home" "$switch" chatgpt --provider 'bad id!' >/dev/null 2>&1
+check "invalid id rejected" "1" "$([[ $? -ne 0 ]] && echo 1 || echo 0)"
+CODEX_HOME="$home" "$switch" chatgpt --provider >/dev/null 2>&1
+check "missing id rejected" "1" "$([[ $? -ne 0 ]] && echo 1 || echo 0)"
+set -e
+check "config intact after rejection" "openai" "$(routing "$home")"
+
+echo "the doctor reads a custom id as the active provider"
+home="$(new_home relay-doctor)"
+CODEX_HOME="$home" CODEX_API_BASE_URL="https://relay.example.com/v1" \
+  script -qec "$switch api --provider relay" /dev/null <<<'test-key-123' >/dev/null
+seed_db "$home/state_5.sqlite" "relay:current session" "openai:older session"
+out="$(CODEX_HOME="$home" "$doctor")"
+check "active provider is relay" "1" "$(grep -c 'Active provider   : relay' <<<"$out")"
+check "openai session shown as hidden" "1" \
+  "$(grep -c '1 session(s) recorded under a different provider' <<<"$out")"
+
+echo "argument validation"
+set +e
+"$switch" bogus >/dev/null 2>&1;              check "bad mode rejected" "2" "$?"
+"$switch" --help >/dev/null 2>&1;             check "help succeeds" "0" "$?"
+"$switch" chatgpt --bogus >/dev/null 2>&1;    check "unknown flag rejected" "2" "$?"
+set -e
+
+# ----------------------------------------------------------- codex-session-doctor
+
+echo
+echo "== codex-session-doctor =="
+
+echo "read-only report"
+home="$work/doctor"
+mkdir -p "$home"
+printf 'model_provider = "openai"\nopenai_base_url = "https://proxy.example.com/v1"\n' \
+  > "$home/config.toml"
+printf '{"OPENAI_API_KEY":"test"}\n' > "$home/auth.json"
+seed_db "$home/state_5.sqlite" "openai:old account session" \
+  "openai:another session" "myProvider:the migration session" \
+  "myProvider:!archived custom session"
+out="$(CODEX_HOME="$home" "$doctor")"
+check "active provider shown" "1" "$(grep -c 'Active provider   : openai' <<<"$out")"
+check "auth mode shown" "1" "$(grep -c 'Auth mode         : api-key' <<<"$out")"
+check "hidden sessions found" "1" \
+  "$(grep -c '2 session(s) recorded under a different provider' <<<"$out")"
+check "archived flagged" "1" "$(grep -c '\[archived\]' <<<"$out")"
+check "resume hint shown" "1" "$(grep -c 'codex resume 00000003' <<<"$out")"
+check "missing transcripts warned" "1" "$(grep -c 'missing on disk' <<<"$out")"
+
+echo "json report"
+js="$(CODEX_HOME="$home" "$doctor" --json)"
+check "active provider" "openai" \
+  "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["active_provider"])' <<<"$js")"
+check "counts custom provider" "2" \
+  "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["counts_by_provider"]["myProvider"])' <<<"$js")"
+check "pinned flag true" "True" \
+  "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["provider_pinned"])' <<<"$js")"
+
+echo "dry run writes nothing"
+before_db="$(sha256sum "$home/state_5.sqlite" | cut -d' ' -f1)"
+out="$(CODEX_HOME="$home" "$doctor" --relabel myProvider)"
+check "dry run announced" "1" "$(grep -c 'Dry run' <<<"$out")"
+check "db unchanged" "$before_db" "$(sha256sum "$home/state_5.sqlite" | cut -d' ' -f1)"
+
+echo "--relabel --apply retags and snapshots"
+out="$(CODEX_HOME="$home" "$doctor" --relabel myProvider --apply)"
+check "retag reported" "1" "$(grep -c 'Retagged 2 sessions' <<<"$out")"
+check "backup created" "1" \
+  "$(find "$home/backups/session-doctor" -name 'state_5.sqlite' | wc -l)"
+check "single id remains" "1" "$(distinct_providers "$home")"
+check "nothing hidden now" "1" \
+  "$(CODEX_HOME="$home" "$doctor" | grep -c 'Nothing hidden')"
+
+echo "relabel of an unknown provider is a no-op"
+out="$(CODEX_HOME="$home" "$doctor" --relabel ghostProvider)"
+check "no-op reported" "1" "$(grep -c 'Nothing to do' <<<"$out")"
+
+echo "an unpinned model_provider is reported as a hazard"
+split="$work/split"
+mkdir -p "$split"
+printf 'model = "gpt-5.6-sol"\n' > "$split/config.toml"
+printf '{"OPENAI_API_KEY":"test"}\n' > "$split/auth.json"
+seed_db "$split/state_5.sqlite" "openai:api session" "codex:account session" \
+  "chatgpt:older account session"
+out="$(CODEX_HOME="$split" "$doctor")"
+check "not-pinned shown" "1" "$(grep -c 'not pinned in config.toml' <<<"$out")"
+check "hazard warned" "1" \
+  "$(grep -c 'WARNING: config.toml does not pin model_provider' <<<"$out")"
+check "known ids listed" "1" "$(grep -c 'openai, codex, chatgpt' <<<"$out")"
+check "normalize suggested" "1" \
+  "$(grep -q -- '--normalize --apply' <<<"$out" && echo 1 || echo 0)"
+
+echo "normalize refuses without a target"
+before_db="$(sha256sum "$split/state_5.sqlite" | cut -d' ' -f1)"
+set +e
+CODEX_HOME="$split" "$doctor" --normalize >/dev/null 2>&1
+status=$?
+set -e
+check "exit code non-zero" "1" "$([[ $status -ne 0 ]] && echo 1 || echo 0)"
+check "db untouched" "$before_db" "$(sha256sum "$split/state_5.sqlite" | cut -d' ' -f1)"
+
+echo "normalize --to works on an unpinned config"
+out="$(CODEX_HOME="$split" "$doctor" --normalize --to openai --apply)"
+check "two ids converged" "1" "$(grep -c 'Retagged 2 sessions' <<<"$out")"
+check "single id remains" "1" "$(distinct_providers "$split")"
+
+echo "normalize converges onto the pinned provider"
+split2="$work/split2"
+mkdir -p "$split2"
+printf 'model_provider = "openai"\n' > "$split2/config.toml"
+seed_db "$split2/state_5.sqlite" "openai:api session" "codex:account session" \
+  "chatgpt:older account session"
+out="$(CODEX_HOME="$split2" "$doctor" --normalize)"
+check "both stray ids listed" "1" "$(grep -c "'chatgpt', 'codex'" <<<"$out")"
+check "active provider untouched" "0" "$(grep -c '00000001' <<<"$out")"
+out="$(CODEX_HOME="$split2" "$doctor" --normalize --apply)"
+check "retag reported" "1" "$(grep -c 'Retagged 2 sessions' <<<"$out")"
+check "nothing hidden now" "1" \
+  "$(CODEX_HOME="$split2" "$doctor" | grep -c 'Nothing hidden')"
+
+echo "normalize is idempotent"
+out="$(CODEX_HOME="$split2" "$doctor" --normalize)"
+check "no-op reported" "1" "$(grep -c 'Nothing to do' <<<"$out")"
+
+echo "mutually exclusive modes are rejected"
+set +e
+CODEX_HOME="$split2" "$doctor" --normalize --relabel codex >/dev/null 2>&1
+check "rejected" "1" "$([[ $? -ne 0 ]] && echo 1 || echo 0)"
+set -e
+
+echo "the highest state DB version is selected"
+versioned="$work/versioned"
+mkdir -p "$versioned"
+printf 'model_provider = "openai"\n' > "$versioned/config.toml"
+seed_db "$versioned/state_5.sqlite" "stale:should not be read"
+cp "$versioned/state_5.sqlite" "$versioned/state_12.sqlite"
+python3 -c "
+import sqlite3
+db = sqlite3.connect('$versioned/state_12.sqlite')
+db.execute(\"update threads set model_provider='openai'\")
+db.commit()"
+out="$(CODEX_HOME="$versioned" "$doctor")"
+check "picked state_12" "1" "$(grep -c 'State DB          : state_12.sqlite' <<<"$out")"
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+[[ $fail -eq 0 ]]

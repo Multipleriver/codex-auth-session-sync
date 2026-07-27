@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# Switch Codex between ChatGPT-account login and API-key login while keeping a
+# single shared local chat-history pool. Never moves or deletes transcripts.
+#
+# See README.md for why the provider id decides session visibility.
+set -euo pipefail
+
+umask 077
+
+readonly official_api_base_url="https://api.openai.com/v1"
+readonly managed_comment="# Authentication routing managed by codex-auth-switch."
+readonly managed_block_marker="# Managed provider block for codex-auth-switch. Do not edit by hand."
+
+usage() {
+  cat <<'EOF'
+Usage: codex-auth-switch <chatgpt|api> [--provider <id>] [--normalize-sessions]
+
+Switch the shared Codex CLI/IDE authentication mode without moving or deleting
+local session transcripts.
+
+  chatgpt    ChatGPT account login (browser flow)
+  api        API key login (hidden terminal input)
+
+Both modes pin the same provider id, so every session is recorded under one id and
+stays visible in both modes. Only the endpoint changes per mode.
+
+The provider id is a capability declaration, not just routing:
+
+  openai        Codex treats the provider as OpenAI-native and sends
+                /responses/compact for context compaction. Correct for the
+                official API and for relays that implement that endpoint.
+  <custom id>   Codex uses a plain /responses summary instead. Use this when a
+                relay implements only the basic Responses API and the compact
+                call fails.
+
+Options:
+  --provider <id>       Provider id to pin. Default openai. May also be set as
+                        provider_id=... in $CODEX_SWITCH_CONFIG, or via
+                        CODEX_PROVIDER_ID. Changing it hides sessions recorded
+                        under the previous id until you converge the pool.
+  --normalize-sessions  After a successful switch, retag any session recorded
+                        under another provider id onto the active one. Use this if
+                        a Codex version records a different id for one login
+                        method. May also be enabled permanently with
+                        normalize_sessions = true in $CODEX_SWITCH_CONFIG.
+
+Run codex-session-doctor for a read-only report of the session pool.
+
+Environment:
+  CODEX_HOME           Codex state directory (default: ~/.codex)
+  CODEX_API_BASE_URL   API endpoint for API mode. May also be set as
+                       api_base_url=... in $CODEX_SWITCH_CONFIG
+  CODEX_SWITCH_CONFIG  Config file path
+                       (default: ${XDG_CONFIG_HOME:-~/.config}/codex-auth-session-sync/config)
+
+If no endpoint is configured, API mode uses the official OpenAI endpoint.
+API keys are never written to this repository, argv, or shell history.
+EOF
+}
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+mode="${1:-}"
+if [[ "$mode" == "-h" || "$mode" == "--help" ]]; then
+  usage
+  exit 0
+fi
+if [[ "$mode" != "chatgpt" && "$mode" != "api" ]]; then
+  usage >&2
+  exit 2
+fi
+shift
+
+normalize_sessions=0
+provider_id=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --normalize-sessions) normalize_sessions=1; shift ;;
+    --provider)
+      [[ -n "${2:-}" ]] || die "--provider needs a provider id"
+      provider_id="$2"; shift 2 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+command -v codex >/dev/null 2>&1 || die "codex was not found in PATH"
+command -v flock >/dev/null 2>&1 || die "flock was not found in PATH"
+
+codex_home="${CODEX_HOME:-$HOME/.codex}"
+config_file="$codex_home/config.toml"
+auth_file="$codex_home/auth.json"
+
+switch_config="${CODEX_SWITCH_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/codex-auth-session-sync/config}"
+api_base_url="${CODEX_API_BASE_URL:-}"
+if [[ -z "$api_base_url" && -f "$switch_config" ]]; then
+  api_base_url="$(sed -n 's/^[[:space:]]*api_base_url[[:space:]]*=[[:space:]]*//p' "$switch_config" |
+    tail -n 1 | tr -d '"'"'"' \t\r')"
+fi
+[[ -n "$api_base_url" ]] || api_base_url="$official_api_base_url"
+
+# Provider id precedence: --provider, then env, then config file, then openai.
+[[ -n "$provider_id" ]] || provider_id="${CODEX_PROVIDER_ID:-}"
+if [[ -z "$provider_id" && -f "$switch_config" ]]; then
+  provider_id="$(sed -n 's/^[[:space:]]*provider_id[[:space:]]*=[[:space:]]*//p' "$switch_config" |
+    tail -n 1 | tr -d '"'"'"' \t\r')"
+fi
+[[ -n "$provider_id" ]] || provider_id="openai"
+if [[ ! "$provider_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  die "provider id must match [A-Za-z0-9_-]+ (got: $provider_id)"
+fi
+
+if [[ $normalize_sessions -eq 0 && -f "$switch_config" ]]; then
+  configured_normalize="$(sed -n 's/^[[:space:]]*normalize_sessions[[:space:]]*=[[:space:]]*//p' \
+    "$switch_config" | tail -n 1 | tr -d '"'"'"' \t\r')"
+  [[ "$configured_normalize" != "true" ]] || normalize_sessions=1
+fi
+
+[[ -d "$codex_home" ]] || die "CODEX_HOME does not exist: $codex_home"
+[[ ! -L "$config_file" ]] || die "refusing to replace symlinked config: $config_file"
+[[ ! -L "$auth_file" ]] || die "refusing to replace symlinked credentials: $auth_file"
+
+# The provider id is a capability declaration, not just routing. Codex treats the
+# built-in `openai` id as supporting OpenAI-only remote compaction and sends
+# /responses/compact to whatever base_url is configured. A relay that implements
+# only the basic Responses API can fail there, so a custom id is the escape hatch:
+# it gets a plain /responses summary instead.
+#
+# `openai` carries its endpoint in the top-level openai_base_url; a custom id needs
+# a [model_providers.<id>] block. Either way the id stays the same across both auth
+# modes, so the session pool never splits. Only base_url changes per mode.
+if [[ "$mode" == "api" ]]; then
+  effective_base_url="$api_base_url"
+else
+  effective_base_url="$official_api_base_url"
+fi
+
+# Only a non-official endpoint needs to be written out for the built-in provider.
+emit_base_url=0
+if [[ "$provider_id" == "openai" ]]; then
+  if [[ "$effective_base_url" != "$official_api_base_url" ]]; then
+    emit_base_url=1
+  fi
+fi
+
+if [[ "$mode" == "api" ]]; then
+  if [[ "$api_base_url" != https://* || "$api_base_url" == *'"'* || \
+        "$api_base_url" == *' '* || "$api_base_url" == *$'\n'* || \
+        "$api_base_url" == *$'\r'* ]]; then
+    die "API endpoint must be a valid HTTPS URL without whitespace"
+  fi
+
+  [[ -t 0 ]] || die "API key input requires an interactive terminal"
+  printf 'API endpoint: %s\n' "$api_base_url"
+  if ! IFS= read -r -s -p 'Enter API key: ' api_key; then
+    printf '\n' >&2
+    die "API key input was cancelled"
+  fi
+  printf '\n'
+  [[ -n "$api_key" ]] || die "API key cannot be empty"
+else
+  api_key=""
+fi
+
+exec 9>"$codex_home/.auth-switch.lock"
+flock -n 9 || die "another Codex authentication switch is already running"
+
+timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+backup_dir="$codex_home/backups/auth-switch/${timestamp}-$$-$mode"
+mkdir -p "$backup_dir"
+chmod 700 "$codex_home/backups" "$codex_home/backups/auth-switch" "$backup_dir"
+
+config_existed=0
+auth_existed=0
+mutation_started=0
+committed=0
+config_snapshot=""
+auth_snapshot=""
+new_config=""
+
+if [[ -f "$config_file" ]]; then
+  config_existed=1
+  cp -p "$config_file" "$backup_dir/config.toml"
+  config_snapshot="$(mktemp "$codex_home/.auth-switch-config.XXXXXX")"
+  cp -p "$config_file" "$config_snapshot"
+else
+  install -m 600 /dev/null "$backup_dir/config.toml.was-absent"
+  install -m 600 /dev/null "$config_file"
+fi
+
+if [[ -f "$auth_file" ]]; then
+  auth_existed=1
+  auth_snapshot="$(mktemp "$codex_home/.auth-switch-auth.XXXXXX")"
+  cp -p "$auth_file" "$auth_snapshot"
+fi
+
+rollback_and_cleanup() {
+  status=$?
+  set +e
+
+  if [[ $committed -ne 1 && $mutation_started -eq 1 ]]; then
+    printf '\nSwitch failed; restoring the previous Codex configuration and credentials.\n' >&2
+    if [[ $config_existed -eq 1 ]]; then
+      cp -p "$config_snapshot" "$config_file"
+    else
+      rm -f "$config_file"
+    fi
+
+    if [[ $auth_existed -eq 1 ]]; then
+      cp -p "$auth_snapshot" "$auth_file"
+    else
+      rm -f "$auth_file"
+    fi
+  fi
+
+  [[ -z "$config_snapshot" ]] || rm -f "$config_snapshot"
+  [[ -z "$auth_snapshot" ]] || rm -f "$auth_snapshot"
+  [[ -z "$new_config" ]] || rm -f "$new_config"
+  api_key=""
+  exit "$status"
+}
+trap rollback_and_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Warn (do not silently rewrite) when the previous provider was a custom one,
+# because sessions recorded under it are hidden from provider-filtered clients.
+previous_provider="$(sed -n 's/^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+  "$config_file" | tail -n 1)"
+
+new_config="$(mktemp "$codex_home/.auth-switch-new-config.XXXXXX")"
+awk -v emit_base_url="$emit_base_url" -v endpoint="$effective_base_url" \
+    -v provider="$provider_id" -v managed="$managed_comment" \
+    -v managed_block_marker="$managed_block_marker" '
+  function emit_routing() {
+    print managed
+    print "model_provider = \"" provider "\""
+    if (emit_base_url == 1) {
+      print "openai_base_url = \"" endpoint "\""
+    }
+    injected = 1
+  }
+
+  BEGIN {
+    top_level = 1
+    injected = 0
+    dropping_managed_block = 0
+  }
+
+  {
+    line = $0
+
+    # Drop every provider block this script previously managed, whatever its id,
+    # so switching provider ids does not leave stale blocks behind.
+    if (dropping_managed_block) {
+      if (line ~ /^\[/) {
+        if (!managed_header_seen) {
+          managed_header_seen = 1   # this is the block we are dropping
+          next
+        }
+        # A later table starts: the managed block is over.
+        dropping_managed_block = 0
+        managed_header_seen = 0
+      } else {
+        next
+      }
+    }
+    if (line == managed_block_marker) {
+      dropping_managed_block = 1
+      managed_header_seen = 0
+      next
+    }
+
+    # Once a table header appears, top-level keys are over: inject before it.
+    if (top_level && line ~ /^\[/) {
+      if (!injected) {
+        emit_routing()
+        print ""
+      }
+      top_level = 0
+      print line
+      next
+    }
+
+    if (top_level && line == managed) {
+      next
+    }
+
+    # Replace any existing routing keys with the managed block.
+    if (top_level && line ~ /^[[:space:]]*(model_provider|openai_base_url)[[:space:]]*=/) {
+      if (!injected) {
+        emit_routing()
+      }
+      next
+    }
+
+    print line
+  }
+
+  END {
+    if (!injected) {
+      emit_routing()
+    }
+  }
+' "$config_file" >"$new_config"
+
+# A custom provider id carries its endpoint in its own block rather than in the
+# top-level openai_base_url. requires_openai_auth keeps both login methods usable.
+if [[ "$provider_id" != "openai" ]]; then
+  {
+    printf '\n%s\n' "$managed_block_marker"
+    printf '[model_providers.%s]\n' "$provider_id"
+    printf 'name = "%s"\n' "$provider_id"
+    printf 'base_url = "%s"\n' "$effective_base_url"
+    printf 'wire_api = "responses"\n'
+    printf 'requires_openai_auth = true\n'
+  } >>"$new_config"
+fi
+
+chmod --reference="$config_file" "$new_config"
+mutation_started=1
+mv "$new_config" "$config_file"
+new_config=""
+
+if ! codex features list >/dev/null; then
+  die "Codex rejected the updated config.toml"
+fi
+
+printf 'Configuration backup: %s\n' "$backup_dir/config.toml"
+printf 'Shared Codex home:     %s\n' "$codex_home"
+printf 'Provider id:           %s\n' "$provider_id"
+printf 'Endpoint:              %s\n' "$effective_base_url"
+if [[ "$provider_id" == "openai" ]]; then
+  printf 'Compaction:            OpenAI-native (/responses/compact)\n'
+else
+  printf 'Compaction:            generic (/responses summary)\n'
+fi
+if [[ -n "$previous_provider" && "$previous_provider" != "$provider_id" ]]; then
+  printf '\nNote: model_provider was %s, now %s.\n' "$previous_provider" "$provider_id"
+  printf 'Sessions recorded under %s stay on disk but are hidden from clients\n' "$previous_provider"
+  printf 'that filter by the active provider. Run codex-session-doctor to list them,\n'
+  printf 'or re-run this command with --normalize-sessions to converge the pool.\n'
+fi
+
+codex logout >/dev/null
+
+if [[ "$mode" == "chatgpt" ]]; then
+  printf '\nOpening the ChatGPT browser login flow...\n'
+  if ! codex login; then
+    die "ChatGPT login did not complete"
+  fi
+else
+  printf '\nSaving the API credential through codex login...\n'
+  if ! printf '%s' "$api_key" | codex login --with-api-key; then
+    die "API key login did not complete"
+  fi
+fi
+
+api_key=""
+if ! codex login status; then
+  die "Codex could not verify the new login"
+fi
+
+committed=1
+printf '\nAuthentication switch complete. Local sessions were not modified.\n'
+
+# A Codex version may record a different provider id for this login method. If
+# asked, converge the pool so no session is left behind under the old id.
+if [[ $normalize_sessions -eq 1 ]]; then
+  doctor="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/codex-session-doctor"
+  if [[ -x "$doctor" ]]; then
+    printf '\nConverging session provider ids...\n'
+    if ! CODEX_HOME="$codex_home" "$doctor" --normalize --apply; then
+      printf 'Warning: session normalization failed. The switch itself succeeded.\n' >&2
+      printf 'Run codex-session-doctor to inspect the pool.\n' >&2
+    fi
+  else
+    printf 'Warning: codex-session-doctor not found next to this script.\n' >&2
+  fi
+fi
+
+printf '\nReload VS Code with: Ctrl+Shift+P -> Developer: Reload Window\n'
+printf 'To inspect all local sessions, run: codex resume --all\n'
